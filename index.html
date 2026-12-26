@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>停車剩餘格數（台北・基隆）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #fff; color: #222; line-height: 1.75;
+         font-family: "Noto Sans TC", -apple-system, "Microsoft JhengHei", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 0 14px 40px; }
+  header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #ddd; padding: 8px 0; z-index: 2; }
+  h1 { font-size: 1.35rem; margin: 6px 0 0; }
+  h2 { font-size: 1.1rem; margin: 0; }
+  h2.region { font-size: 1.25rem; margin: 20px 0 0; scroll-margin-top: 150px; }
+  p { margin: 4px 0; }
+  a { color: #0b57d0; word-break: break-all; }
+  button { font: inherit; padding: 4px 14px; border: 1px solid #999; background: #fff; border-radius: 4px; }
+  .small { font-size: .85rem; color: #555; }
+  .alert { border: 1px solid; border-radius: 4px; padding: 6px 10px; margin: 8px 0; }
+  .alert.error { border-color: #b3261e; background: #fdecea; color: #8c1d18; }
+  .alert.warn  { border-color: #e8710a; background: #fff1e0; color: #8a4200; }
+  .alert.test  { border-color: #6750a4; background: #f1ecfa; color: #3f2b77; }
+  .alert.info  { border-color: #ccc; background: #f6f6f6; }
+  .card { border: 1px solid #ddd; border-left: 8px solid #999; border-radius: 4px; padding: 10px 12px; margin: 12px 0; }
+  .card.red    { border-left-color: #b3261e; }
+  .card.yellow { border-left-color: #e0a800; }
+  .card.green  { border-left-color: #1e7e34; }
+  .card.gray   { border-left-color: #999; }
+  .card.event  { border: 2px solid #b3261e; border-left-width: 8px; background: #fdecea; }
+  .spaces { font-size: 1.9rem; font-weight: 700; line-height: 1.4; }
+  .red .spaces { color: #b3261e; }
+  .yellow .spaces { color: #8a6500; }
+  .green .spaces { color: #1e7e34; }
+  .gray .spaces { color: #666; font-size: 1.4rem; }
+  .event > .reading .spaces { color: #b3261e; }
+  .tag { font-size: .85rem; font-weight: 400; border: 1px solid currentColor; border-radius: 3px; padding: 0 5px; margin-left: 6px; white-space: nowrap; display: inline-block; }
+  .nearby { border-top: 1px dashed #bbb; margin-top: 8px; padding-top: 6px; }
+  .nearby .spaces { font-size: 1.2rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  td, th { border: 1px solid #ccc; padding: 4px 8px; text-align: left; vertical-align: top; }
+</style>
+</head>
+<body>
+<main>
+  <noscript><p class="alert error">此頁需要 JavaScript 才能讀取停車資料。</p></noscript>
+  <div id="app"><p>讀取中…</p></div>
+</main>
+
+<script>
+"use strict";
+
+/* ========== 可修改的設定 ========== */
+
+var SOURCES = {
+  live: "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_allavailable.xml",
+  desc: "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_alldesc.xml",
+  /* 基隆：交通部 TDX。不登入使用，每個網路每天約 20 次，所以不自動更新 */
+  keelung: "https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/ParkingAvailability/City/Keelung?%24format=JSON"
+};
+
+/* 內建備援：靜態檔讀不到時用這裡的總格數 */
+var LOTS = {
+  TPE1813: { name: "南港 LaLaport 停車場", total: 2378 },
+  TPE0980: { name: "南港立體停車場（P棟）", total: 457 },
+  TPE0108: { name: "興雅國中地下停車場", total: 447 },
+  TPE1661: { name: "臺北大巨蛋園區停車場", total: 1901 }
+};
+
+/*
+ * 地點表。priceOverride 是人工核實的費率：price、source、date 三個都填了才會採用，
+ * 例：priceOverride: { price: "100 元/時", source: "現場公告照片", date: "2027-01-05" }
+ */
+var ROUTE_NOTE = "經商場地下連通口進站，連通口開放時間以現場為準。";
+var PLACES = [
+  { key: "lalaport", title: "① LaLaport", lot: "TPE1813", listPrice: "200/時",
+    priceOverride: { price: "", source: "", date: "" },
+    notes: ["牌價未折抵，本頁不計算總價。", "費率尚未核到官方原文。"] },
+  /* 南港車站地下停車場（TPE0959）即時資料裡沒有，所以不查詢，只列鄰近的 P棟 */
+  { key: "nangang", title: "② 南港車站", lot: null,
+    notes: ["南港車站地下停車場沒有即時資料，本頁不查詢。"],
+    nearby: { lot: "TPE0980", label: "鄰近參考，非本場" } },
+  { key: "dome", title: "③ 大巨蛋", lot: "TPE1661", listPrice: "100/時", dome: true,
+    priceOverride: { price: "", source: "", date: "" },
+    notes: ["費率尚未核到官方原文。"] },
+  { key: "east", title: "④ 東區地下街", lot: "TPE1661", listPrice: "100/時", dome: true,
+    priceOverride: { price: "", source: "", date: "" },
+    notes: ["停在大巨蛋停車場。",
+            "國父紀念館站搭 1 站到忠孝敦化（東端）或 2 站到忠孝復興（西端）。",
+            ROUTE_NOTE, "費率尚未核到官方原文。"] },
+  { key: "yr", title: "⑤ Y區／R區", lot: "TPE1661", listPrice: "100/時", dome: true,
+    priceOverride: { price: "", source: "", date: "" },
+    notes: ["停在大巨蛋停車場。",
+            "捷運板南線 5 站到台北車站，單程 NT$20，車程約 8 分鐘，不含候車與站內步行。",
+            ROUTE_NOTE, "費率尚未核到官方原文。"] },
+  { key: "xingya", title: "⑥ 興雅國中地下停車場", lot: "TPE0108", listPrice: "30/時",
+    priceOverride: { price: "", source: "", date: "" },
+    notes: ["松德路200巷18號地下。", "費率尚未核到官方原文。"] }
+];
+
+/* 基隆停車場（代碼、格數、牌價取自 TDX，2026-12-26） */
+var KEELUNG = [
+  { id: "KEE11101", title: "信二停車場", name: "力揚基隆信二立體", total: 500, address: "信二路232之1號", price: "" },
+  { id: "KEE11307", title: "信義國小停車場", name: "信義國小地下停車場", total: 349, address: "仁二路135號B1", price: "30/時" },
+  { id: "KEE12202", title: "信義區公所力揚停車場", name: "力揚信義區公所", total: 42, address: "信二路179號旁", price: "" },
+  { id: "KEE11305", title: "東岸停車場", name: "基隆東岸停車場", total: 577, address: "仁二路236號B1-B4", price: "30/時" }
+];
+var KEELUNG_CACHE_MINUTES = 5;
+
+/* 大巨蛋活動清單。有改清單（或重新查證過）就把 LIST_UPDATED 改成當天日期。 */
+var EVENT_SOURCE = "https://dot.gov.taipei/News_Content.aspx?n=D739A9F6B5C0AB95&s=8B38B22B56A1D01D&sms=72544237BBE4C5F6";
+var EVENTS = [
+  { date: "2026-12-26", name: "米津玄師", start: "15:00", end: "20:30", source: EVENT_SOURCE },
+  { date: "2026-12-27", name: "米津玄師", start: "15:00", end: "20:30", source: EVENT_SOURCE }
+];
+var LIST_UPDATED = "2026-12-26";
+var CALENDAR_URL = "https://majorevent.gov.taipei/News.aspx?n=3D3E2948CDA72DD8&sms=E2A80B3BD6378AB0";
+var BOSS_TEXT = "老闆選定：大巨蛋活動日不開車停大巨蛋";
+
+var WARN_MINUTES = 15;
+var HIDE_MINUTES = 60;
+var LIST_STALE_DAYS = 7;
+
+/* ========== 資料解析與判斷 ========== */
+
+var MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+
+/* "Sat Dec 26 17:10:00 CST 2026"（CST = 台北 UTC+8）→ 毫秒時間戳；看不懂回傳 null */
+function parseUpdateTime(text) {
+  var m = /^\s*[A-Za-z]{3}\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+CST\s+(\d{4})\s*$/.exec(text || "");
+  if (!m || !(m[1] in MONTHS)) return null;
+  return Date.UTC(+m[6], MONTHS[m[1]], +m[2], +m[3] - 8, +m[4], +m[5]);
+}
+
+function taipeiParts(ms) {
+  var out = {};
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "2-digit",
+    day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .formatToParts(new Date(ms)).forEach(function (p) { out[p.type] = p.value; });
+  return out;
+}
+function taipeiDate(ms) { var p = taipeiParts(ms); return p.year + "-" + p.month + "-" + p.day; }
+function taipeiStamp(ms) { var p = taipeiParts(ms); return taipeiDate(ms) + " " + p.hour + ":" + p.minute; }
+
+function xmlParks(text) {
+  var doc = new DOMParser().parseFromString(text, "text/xml");
+  if (doc.getElementsByTagName("parsererror").length) throw new Error("XML 格式無法解析");
+  var parks = doc.getElementsByTagName("PARK");
+  if (!parks.length) throw new Error("檔案內沒有停車場資料");
+  return { doc: doc, parks: parks };
+}
+function child(node, tag) {
+  var n = node.getElementsByTagName(tag)[0];
+  return n ? n.textContent.trim() : "";
+}
+function toCount(text) { return /^-?\d+$/.test(text) ? parseInt(text, 10) : null; }
+
+function parseLive(text) {
+  var x = xmlParks(text), available = {};
+  for (var i = 0; i < x.parks.length; i++) {
+    var id = child(x.parks[i], "ID");
+    if (LOTS[id]) available[id] = toCount(child(x.parks[i], "AVAILABLECAR"));
+  }
+  var u = x.doc.getElementsByTagName("UPDATETIME")[0];
+  var updated = parseUpdateTime(u ? u.textContent : "");
+  if (updated === null) throw new Error("更新時間格式看不懂，無法確認資料新舊");
+  return { updated: updated, available: available };
+}
+
+function parseDesc(text) {
+  var x = xmlParks(text), info = {};
+  for (var i = 0; i < x.parks.length; i++) {
+    var id = child(x.parks[i], "ID");
+    if (LOTS[id]) info[id] = { name: child(x.parks[i], "NAME"), total: toCount(child(x.parks[i], "TOTALCAR")) };
+  }
+  return info;
+}
+
+/* TDX JSON → 只取小型車（SpaceType 1） */
+function parseKeelung(text) {
+  var list;
+  try { list = JSON.parse(text).ParkingAvailabilities; } catch (e) { list = null; }
+  if (!Array.isArray(list)) throw new Error("回傳內容無法解析");
+  var out = {};
+  list.forEach(function (p) {
+    var car = (p.Availabilities || []).filter(function (a) { return a.SpaceType === 1; })[0];
+    var time = Date.parse(p.DataCollectTime);
+    out[p.CarParkID] = {
+      available: car && Number.isInteger(car.AvailableSpaces) ? car.AvailableSpaces : null,
+      total: car && car.NumberOfSpaces > 0 ? car.NumberOfSpaces : null,
+      time: isNaN(time) ? null : time,
+      open: p.ServiceStatus === 1
+    };
+  });
+  return out;
+}
+
+function readKeelung(lot, kl, now) {
+  var out = { id: lot.id, name: lot.name, total: lot.total, available: null, color: "gray", reason: "", time: null, old: false };
+  if (!kl) { out.reason = "尚未查詢"; return out; }
+  if (kl.loading) { out.reason = "讀取中…"; return out; }
+  if (!kl.data) { out.reason = "基隆資料來源失敗"; return out; }
+  var d = kl.data[lot.id];
+  if (!d) { out.reason = "即時資料中沒有這個停車場"; return out; }
+  if (d.total) out.total = d.total;
+  out.time = d.time;
+  var age = ageState(d.time, now);
+  if (age === "none") { out.reason = "沒有資料時間，無法確認新舊"; return out; }
+  if (age === "expired") { out.reason = "資料超過 " + HIDE_MINUTES + " 分鐘未更新"; return out; }
+  if (age === "future") { out.reason = "資料時間比手機時間晚很多，請檢查手機時鐘"; return out; }
+  if (!d.open) { out.reason = "來源標示未營業"; return out; }
+  if (d.available === null || d.available < 0) { out.reason = "來源回報無資料"; return out; }
+  out.available = d.available;
+  out.color = colorFor(d.available, out.total);
+  out.old = age === "old";
+  return out;
+}
+
+function ageState(updated, now) {
+  if (updated === null) return "none";
+  var minutes = (now - updated) / 60000;
+  if (minutes < -WARN_MINUTES) return "future";
+  if (minutes > HIDE_MINUTES) return "expired";
+  if (minutes > WARN_MINUTES) return "old";
+  return "fresh";
+}
+
+function colorFor(available, total) {
+  if (available === 0) return "red";
+  var ratio = available / total;
+  return ratio < 0.05 ? "red" : ratio < 0.20 ? "yellow" : "green";
+}
+
+function readLot(id, state, now) {
+  var desc = state.desc && state.desc[id];
+  var total = desc && desc.total > 0 ? desc.total : LOTS[id].total;
+  var out = { id: id, name: (desc && desc.name) || LOTS[id].name, total: total,
+              available: null, color: "gray", reason: "" };
+  if (state.loading) { out.reason = "讀取中…"; return out; }
+  if (!state.live) { out.reason = "即時資料來源失敗"; return out; }
+  var age = ageState(state.live.updated, now);
+  if (age === "expired") { out.reason = "資料超過 " + HIDE_MINUTES + " 分鐘未更新"; return out; }
+  if (age === "future") { out.reason = "更新時間比手機時間晚很多，請檢查手機時鐘"; return out; }
+  if (!(id in state.live.available)) { out.reason = "即時資料中沒有這個停車場"; return out; }
+  var n = state.live.available[id];
+  if (n === null || n < 0) { out.reason = "來源回報無資料"; return out; }
+  out.available = n;
+  out.color = colorFor(n, total);
+  return out;
+}
+
+function dayDiff(a, b) { return Math.round((Date.parse(a + "T00:00:00Z") - Date.parse(b + "T00:00:00Z")) / 86400000); }
+
+function eventStatus(now, events, listUpdated) {
+  var today = taipeiDate(now);
+  var hits = events.filter(function (e) { return e.date === today; });
+  if (hits.length) return { kind: "event", today: today, events: hits };
+  var age = /^\d{4}-\d{2}-\d{2}$/.test(listUpdated || "") ? dayDiff(today, listUpdated) : NaN;
+  var ok = age >= -1 && age <= LIST_STALE_DAYS;
+  return { kind: ok ? "none-listed" : "unverified", today: today, events: [] };
+}
+
+function priceText(place) {
+  var o = place.priceOverride || {};
+  if (o.price && o.source && o.date) return "費率（人工核實）：" + o.price + "；來源：" + o.source + "；日期：" + o.date;
+  return "牌價（停管處，未核實）：" + place.listPrice;
+}
+
+/* ========== 畫面 ========== */
+
+function el(tag, cls, text) {
+  var n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function add(parent) {
+  for (var i = 1; i < arguments.length; i++) if (arguments[i]) parent.appendChild(arguments[i]);
+  return parent;
+}
+function link(href, text) {
+  var a = el("a", "", text);
+  a.href = href; a.target = "_blank"; a.rel = "noopener";
+  return a;
+}
+
+function reading(r) {
+  var box = el("div", "reading");
+  if (r.available === null) {
+    add(box, el("div", "spaces", "無即時資料"), el("p", "small", r.reason + "（總格數 " + r.total + "）"));
+  } else {
+    var label = { red: "快滿／已滿", yellow: "偏少", green: "尚有空位" }[r.color];
+    var line = el("div", "spaces", "剩 " + r.available + " 格");
+    line.appendChild(el("span", "tag", label));
+    add(box, line, el("p", "small", "總 " + r.total + " 格，剩餘率 " + (Math.floor(r.available / r.total * 1000) / 10).toFixed(1) + "%"));
+  }
+  return box;
+}
+
+function eventBlock(ev) {
+  var box = el("div", "");
+  if (ev.kind === "event") {
+    add(box, el("p", "", "")).firstChild.appendChild(el("strong", "", BOSS_TEXT));
+    ev.events.forEach(function (e) {
+      var p = el("p", "", "今日活動：" + e.name + "　" + e.start + "–" + e.end + "　");
+      p.appendChild(link(e.source, "來源"));
+      box.appendChild(p);
+    });
+  } else {
+    var p = el("p", "", ev.kind === "unverified" ? "活動未查證　" : "清單內無活動（請自行查官方行事曆）　");
+    p.appendChild(link(CALENDAR_URL, "官方行事曆"));
+    box.appendChild(p);
+  }
+  return box;
+}
+
+function card(place, state, now, ev) {
+  var r = place.lot ? readLot(place.lot, state, now) : null;
+  var isEvent = place.dome && ev.kind === "event";
+  var c = el("section", "card " + (isEvent ? "red event" : r ? r.color : ""));
+  c.setAttribute("data-place", place.key);
+  add(c, el("h2", "", place.title), r && el("p", "small", r.name + "（" + r.id + "）"));
+  if (place.dome) c.appendChild(eventBlock(ev));
+  if (r) add(c, reading(r), el("p", "", priceText(place)));
+  place.notes.forEach(function (n) { c.appendChild(el("p", "small", n)); });
+  if (place.nearby) {
+    var nr = readLot(place.nearby.lot, state, now);
+    var box = el("div", "nearby card-nearby " + nr.color);
+    var head = el("p", "", nr.name + "（" + nr.id + "）");
+    head.appendChild(el("span", "tag", place.nearby.label));
+    add(box, head, reading(nr));
+    c.appendChild(box);
+  }
+  return c;
+}
+
+function keelungCard(lot, kl, now) {
+  var r = readKeelung(lot, kl, now);
+  var c = el("section", "card " + r.color);
+  c.setAttribute("data-place", lot.id);
+  add(c, el("h2", "", lot.title), el("p", "small", r.name + "（" + r.id + "）　" + lot.address), reading(r));
+  if (r.time !== null) c.appendChild(el("p", "small", "資料時間：" + taipeiStamp(r.time)));
+  if (r.old) c.appendChild(el("p", "alert warn", "注意：資料超過 " + WARN_MINUTES + " 分鐘未更新。"));
+  c.appendChild(el("p", "", lot.price ? "牌價（TDX，未核實）：" + lot.price : "牌價：請洽停車場"));
+  return c;
+}
+
+function render(root, state, now, options) {
+  options = options || {};
+  root.textContent = "";
+  var header = el("header");
+  add(header, el("h1", "", "停車剩餘格數"));
+  var when = state.live ? taipeiStamp(state.live.updated) + "（台北時間）" : state.loading ? "讀取中…" : "無法取得";
+  var line = el("p", "", "台北更新時間：" + when + "　");
+  if (options.onRefresh) {
+    var b = el("button", "", state.busy ? "更新中…" : "重新整理");
+    b.disabled = !!state.busy;
+    b.onclick = options.onRefresh;
+    line.appendChild(b);
+  }
+  var note = el("p", "small", "剩餘格數不是預約，數字會快速變動。　");
+  var jump = el("a", "", "跳到基隆");
+  jump.href = "#keelung";
+  add(header, line, add(note, jump));
+  root.appendChild(header);
+
+  if (options.testName) root.appendChild(el("p", "alert test", "測試模式（" + options.testName + "）：以下是假資料，不是即時資料。模擬現在時間：" + taipeiStamp(now)));
+  if (state.liveError) root.appendChild(el("p", "alert error", "資料來源失敗（即時格數）：" + state.liveError));
+  if (state.descError) root.appendChild(el("p", "alert error", "資料來源失敗（停車場基本資料）：" + state.descError + "。總格數改用內建值。"));
+  if (state.live) {
+    var age = ageState(state.live.updated, now);
+    var minutes = Math.floor((now - state.live.updated) / 60000);
+    if (age === "old") root.appendChild(el("p", "alert warn", "注意：資料已 " + minutes + " 分鐘未更新。"));
+    if (age === "expired") root.appendChild(el("p", "alert warn", "資料超過 " + HIDE_MINUTES + " 分鐘未更新（" + minutes + " 分鐘），不顯示格數。"));
+    if (age === "future") root.appendChild(el("p", "alert warn", "資料更新時間比手機時間晚，請檢查手機時鐘。不顯示格數。"));
+  }
+
+  var ev = eventStatus(now, options.events || EVENTS, "listUpdated" in options ? options.listUpdated : LIST_UPDATED);
+  root.appendChild(el("h2", "region", "台北"));
+  PLACES.forEach(function (p) { root.appendChild(card(p, state, now, ev)); });
+
+  var kl = state.kl;
+  var region = el("h2", "region", "基隆");
+  region.id = "keelung";
+  root.appendChild(region);
+  if (options.onKeelung) {
+    var kb = el("button", "", kl && kl.busy ? "查詢中…" : "更新基隆");
+    kb.disabled = !!(kl && kl.busy);
+    kb.onclick = options.onKeelung;
+    root.appendChild(add(el("p"), kb));
+    root.appendChild(el("p", "small", "基隆不會自動更新：免費查詢每個網路每天約 20 次。"));
+  }
+  if (kl && kl.error) root.appendChild(el("p", "alert error", "資料來源失敗（基隆）：" + kl.error));
+  KEELUNG.forEach(function (lot) { root.appendChild(keelungCard(lot, kl, now)); });
+
+  var foot = el("p", "small", "活動清單最後更新日：" + (("listUpdated" in options ? options.listUpdated : LIST_UPDATED) || "缺漏") + "　");
+  foot.appendChild(link("?test=menu", "測試頁"));
+  root.appendChild(foot);
+}
+
+/* ========== 即時執行 ========== */
+
+function fetchText(url, seconds) {
+  var ctl = new AbortController();
+  var timer = setTimeout(function () { ctl.abort(); }, seconds * 1000);
+  return fetch(url, { cache: "no-store", signal: ctl.signal })
+    .then(function (res) {
+      if (!res.ok) throw new Error("伺服器回應 HTTP " + res.status);
+      return res.text();
+    })
+    .catch(function (e) {
+      if (e.name === "AbortError") throw new Error("超過 " + seconds + " 秒沒有回應");
+      if (e instanceof TypeError) throw new Error("連不上資料主機（網路中斷或瀏覽器擋下）");
+      throw e;
+    })
+    .finally(function () { clearTimeout(timer); });
+}
+
+function startLive(root) {
+  var state = { loading: true, busy: false, live: null, desc: null, liveError: "", descError: "",
+                kl: { loading: true, busy: false, data: null, error: "" } };
+
+  function draw() { render(root, state, Date.now(), { onRefresh: loadLive, onKeelung: function () { loadKeelung(true); } }); }
+
+  /* force=false（開頁面時）：5 分鐘內查過就沿用，避免重新開頁面耗掉每日次數 */
+  function loadKeelung(force) {
+    var kl = state.kl;
+    if (kl.busy) return;
+    if (!force) {
+      try {
+        var saved = JSON.parse(localStorage.getItem("keelungCache"));
+        var minutes = (Date.now() - saved.at) / 60000;
+        if (minutes >= 0 && minutes < KEELUNG_CACHE_MINUTES) {
+          kl.data = parseKeelung(saved.text); kl.loading = false; draw(); return;
+        }
+      } catch (e) { /* 沒有暫存就照常查詢 */ }
+    }
+    kl.busy = true; draw();
+    fetchText(SOURCES.keelung, 20)
+      .then(function (t) {
+        kl.data = parseKeelung(t); kl.error = "";
+        try { localStorage.setItem("keelungCache", JSON.stringify({ at: Date.now(), text: t })); } catch (e) {}
+      })
+      .catch(function (e) {
+        kl.data = null;
+        kl.error = /HTTP 429/.test(e.message) ? "今天的免費查詢次數用完了，明天再試" : e.message;
+      })
+      .finally(function () { kl.busy = false; kl.loading = false; draw(); });
+  }
+
+  function loadLive() {
+    if (state.busy) return;
+    state.busy = true; draw();
+    fetchText(SOURCES.live, 20)
+      .then(function (t) { state.live = parseLive(t); state.liveError = ""; })
+      .catch(function (e) { state.live = null; state.liveError = e.message; }) /* 失敗就清掉舊數字 */
+      .finally(function () { state.busy = false; state.loading = false; draw(); });
+  }
+
+  function loadDesc() {
+    fetchText(SOURCES.desc, 60)
+      .then(function (t) { state.desc = parseDesc(t); state.descError = ""; })
+      .catch(function (e) { state.desc = null; state.descError = e.message; })
+      .finally(draw);
+  }
+
+  loadLive();
+  loadDesc();
+  loadKeelung(false);
+  setInterval(loadLive, 60000);
+  setInterval(draw, 15000); /* 讓「資料過期」與「跨午夜」即時反映 */
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { draw(); loadLive(); }
+  });
+}
+
+/* ========== 測試（?test=名稱） ========== */
+
+var NOW = Date.UTC(2026, 11, 26, 9, 20, 0);          /* 台北 2026-12-26 17:20，活動日 */
+var PLAIN = Date.UTC(2026, 11, 29, 2, 0, 0);         /* 台北 2026-12-29 10:00，清單內無活動 */
+var NORMAL = { TPE1813: 1200, TPE0980: 40, TPE1661: 300, TPE0108: 100 };
+
+function cstString(ms) {
+  var d = new Date(ms + 8 * 3600000), p = function (n) { return (n < 10 ? "0" : "") + n; };
+  return "Sun " + Object.keys(MONTHS)[d.getUTCMonth()] + " " + p(d.getUTCDate()) + " " +
+    p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + " CST " + d.getUTCFullYear();
+}
+function fakeLive(values, updated) {
+  return "<DATA><UPDATETIME>" + cstString(updated) + "</UPDATETIME>" + Object.keys(values).map(function (id) {
+    return "<PARK><ID>" + id + "</ID><AVAILABLECAR>" + values[id] + "</AVAILABLECAR></PARK>";
+  }).join("") + "</DATA>";
+}
+function fakeState(values, now, minutesAgo) {
+  return { live: parseLive(fakeLive(values, now - (minutesAgo === undefined ? 5 : minutesAgo) * 60000)),
+           desc: null, liveError: "", descError: "" };
+}
+function same(v) { return { TPE1813: v, TPE0980: v, TPE1661: v, TPE0108: v }; }
+
+function fakeKeelung(n, now, minutesAgo) {
+  var time = new Date(now - minutesAgo * 60000).toISOString();
+  return { data: parseKeelung(JSON.stringify({ ParkingAvailabilities: KEELUNG.map(function (lot) {
+    return { CarParkID: lot.id, ServiceStatus: 1, DataCollectTime: time,
+             Availabilities: [{ SpaceType: 1, NumberOfSpaces: lot.total, AvailableSpaces: n }] };
+  }) })), error: "" };
+}
+function keelungState(kl) { var s = fakeState(NORMAL, PLAIN); s.kl = kl; return s; }
+
+var CASES = {
+  keelung:    { label: "基隆正常數字", now: PLAIN, state: function () { return keelungState(fakeKeelung(30, PLAIN, 5)); }, listUpdated: "2026-12-29" },
+  klstale:    { label: "基隆資料超過 1 小時", now: PLAIN, state: function () { return keelungState(fakeKeelung(30, PLAIN, 75)); } },
+  klfail:     { label: "基隆資料來源失敗", now: PLAIN, state: function () { return keelungState({ data: null, error: "今天的免費查詢次數用完了，明天再試" }); } },
+  normal:     { label: "正常數字（非活動日）", now: PLAIN, state: function () { return fakeState(NORMAL, PLAIN); }, listUpdated: "2026-12-29" },
+  zero:       { label: "0 格", now: PLAIN, state: function () { return fakeState(same(0), PLAIN); }, listUpdated: "2026-12-29" },
+  minus9:     { label: "-9 無資料", now: PLAIN, state: function () { return fakeState(same(-9), PLAIN); } },
+  missing:    { label: "代碼缺失", now: PLAIN, state: function () { return fakeState({ TPE1813: 1200 }, PLAIN); } },
+  stale15:    { label: "過期超過 15 分", now: PLAIN, state: function () { return fakeState(NORMAL, PLAIN, 20); } },
+  stale60:    { label: "過期超過 1 小時", now: PLAIN, state: function () { return fakeState(NORMAL, PLAIN, 75); } },
+  event:      { label: "活動日（③④⑤ 標紅）", now: NOW, state: function () { return fakeState(NORMAL, NOW); } },
+  listold:    { label: "活動清單過期", now: Date.UTC(2027, 0, 10, 2), state: function () { return fakeState(NORMAL, Date.UTC(2027, 0, 10, 2)); } },
+  livefail:   { label: "即時資料來源失敗", now: PLAIN, state: function () { return { live: null, desc: null, liveError: "伺服器回應 HTTP 503", descError: "" }; } },
+  staticfail: { label: "基本資料來源失敗", now: PLAIN, state: function () { var s = fakeState(NORMAL, PLAIN); s.descError = "超過 60 秒沒有回應"; return s; } },
+  midnight:   { label: "跨午夜（12/28 00:00，清單內無活動）", now: Date.UTC(2026, 11, 27, 16, 0), state: function () { return fakeState(NORMAL, Date.UTC(2026, 11, 27, 16, 0)); } }
+};
+
+function renderCase(root, name) {
+  var c = CASES[name];
+  var options = { testName: name };
+  if (c.listUpdated) options.listUpdated = c.listUpdated;
+  render(root, c.state(), c.now, options);
+}
+
+function runChecks() {
+  var results = [];
+  function check(title, fn) {
+    var ok = false, note = "";
+    try { ok = !!fn(); } catch (e) { note = e.message; }
+    results.push({ title: title, ok: ok, note: note });
+  }
+  function view(name) { var d = document.createElement("div"); renderCase(d, name); return d; }
+  function q(v, key) { return v.querySelector('[data-place="' + key + '"]'); }
+  function has(node, text) { return node.textContent.indexOf(text) >= 0; }
+  var dome = ["dome", "east", "yr"];
+
+  check("更新時間換算：CST 當作 UTC+8", function () { return parseUpdateTime("Sat Dec 26 17:10:00 CST 2026") === Date.UTC(2026, 11, 26, 9, 10, 0); });
+  check("看不懂的時間回傳 null", function () { return parseUpdateTime("2026-12-26 17:10") === null; });
+  check("顏色界線：<5% 紅、5~<20% 黃、≥20% 綠、0 紅", function () {
+    return colorFor(0, 100) === "red" && colorFor(4, 100) === "red" && colorFor(5, 100) === "yellow" &&
+           colorFor(19, 100) === "yellow" && colorFor(20, 100) === "green";
+  });
+  check("每個地點對得到代碼", function () {
+    var want = { lalaport: "TPE1813", nangang: null, dome: "TPE1661", east: "TPE1661", yr: "TPE1661", xingya: "TPE0108" };
+    var v = view("normal");
+    return PLACES.length === 6 && PLACES.every(function (p) { return p.lot === want[p.key] && (!p.lot || (LOTS[p.lot] && has(q(v, p.key), p.lot))); }) && has(q(v, "nangang"), "TPE0980") && v.textContent.indexOf("（TPE0959）", 0) < 0;
+  });
+  check("正常資料：顯示格數與總格數", function () { var v = view("normal"); return has(q(v, "lalaport"), "剩 1200 格") && has(q(v, "dome"), "剩 300 格") && has(q(v, "dome"), "總 1901 格"); });
+  check("P棟標示「鄰近參考，非本場」", function () { return has(q(view("normal"), "nangang"), "鄰近參考，非本場"); });
+  check("0 格：紅色", function () { var v = view("zero"); return PLACES.every(function (p) { return has(q(v, p.key), "剩 0 格") && (!p.lot || q(v, p.key).classList.contains("red")); }); });
+  check("-9：灰色「無即時資料」", function () { var v = view("minus9"); return PLACES.every(function (p) { return (!p.lot || q(v, p.key).classList.contains("gray")) && has(q(v, p.key), "無即時資料") && !has(q(v, p.key), "-9"); }); });
+  check("代碼缺失：灰色「無即時資料」", function () { var v = view("missing"); return has(q(v, "nangang"), "無即時資料") && has(q(v, "dome"), "無即時資料") && has(q(v, "lalaport"), "剩 1200 格"); });
+  check(">15 分：橘色警告，仍顯示數字", function () { var v = view("stale15"); return !!v.querySelector(".alert.warn") && has(q(v, "dome"), "剩 300 格"); });
+  check(">1 小時：不顯示數字", function () { var v = view("stale60"); return PLACES.every(function (p) { return (!p.lot || q(v, p.key).classList.contains("gray")) && !/剩 \d+ 格/.test(q(v, p.key).textContent); }); });
+  check("活動日：③④⑤ 同時標紅且仍顯示格數、名稱、時間", function () {
+    var v = view("event");
+    return dome.every(function (k) { var c = q(v, k); return c.classList.contains("event") && has(c, BOSS_TEXT) && has(c, "剩 300 格") && has(c, "米津玄師") && has(c, "15:00–20:30"); }) &&
+           !q(v, "lalaport").classList.contains("event") && !has(v, "封閉") && !has(v, "不能前往");
+  });
+  check("活動日遇資料過期：③④⑤ 仍標紅", function () {
+    var d = document.createElement("div"); render(d, fakeState(NORMAL, NOW, 75), NOW);
+    return dome.every(function (k) { return q(d, k).classList.contains("event") && has(q(d, k), "無即時資料"); });
+  });
+  check("清單超過 7 天：顯示「活動未查證」", function () { var v = view("listold"); return dome.every(function (k) { return has(q(v, k), "活動未查證"); }); });
+  check("清單日期缺漏：顯示「活動未查證」", function () { return eventStatus(PLAIN, EVENTS, "").kind === "unverified"; });
+  check("清單剛好 7 天仍有效、第 8 天過期", function () {
+    return eventStatus(Date.UTC(2027, 0, 2, 4), EVENTS, "2026-12-26").kind === "none-listed" &&
+           eventStatus(Date.UTC(2027, 0, 3, 4), EVENTS, "2026-12-26").kind === "unverified";
+  });
+  check("跨午夜：12/25 23:59 無活動、12/26 00:00 有、12/27 23:59 有、12/28 00:00 無", function () {
+    function k(h, m, d) { return eventStatus(Date.UTC(2026, 11, d, h, m), EVENTS, "2026-12-26").kind; }
+    return k(15, 59, 25) === "none-listed" && k(16, 0, 25) === "event" && k(15, 59, 27) === "event" && k(16, 0, 27) === "none-listed";
+  });
+  check("清單未過期且無條目：只寫「清單內無活動」", function () { var v = view("midnight"); return has(q(v, "dome"), "清單內無活動（請自行查官方行事曆）") && !has(v, "今日無活動"); });
+  check("即時來源失敗：顯示原因、沒有任何格數", function () { var v = view("livefail"); return has(v, "資料來源失敗（即時格數）：伺服器回應 HTTP 503") && !/剩 \d+ 格/.test(v.textContent); });
+  check("基本資料失敗：顯示原因、用內建總格數、格數照常", function () { var v = view("staticfail"); return has(v, "資料來源失敗（停車場基本資料）") && has(q(v, "lalaport"), "總 2378 格"); });
+  check("Y區／R區註記：5 站、NT$20", function () { var c = q(view("normal"), "yr"); return has(c, "5 站到台北車站") && has(c, "NT$20"); });
+  check("費率覆寫缺一項就只顯示牌價（未核實）", function () {
+    var p = { listPrice: "100/時", priceOverride: { price: "90", source: "x", date: "" } };
+    return priceText(p).indexOf("牌價（停管處，未核實）") === 0;
+  });
+  check("頁面沒有「不淋雨」字樣", function () { return !has(view("normal"), "不淋雨"); });
+  check("基隆四場都顯示格數與資料時間", function () {
+    var v = view("keelung");
+    return KEELUNG.length === 4 && KEELUNG.every(function (lot) { return has(q(v, lot.id), "剩 30 格") && has(q(v, lot.id), "資料時間"); });
+  });
+  check("基隆超過 1 小時：不顯示數字", function () { var v = view("klstale"); return KEELUNG.every(function (lot) { return has(q(v, lot.id), "無即時資料") && !/剩 \d+ 格/.test(q(v, lot.id).textContent); }); });
+  check("基隆來源失敗：顯示原因，台北照常", function () { var v = view("klfail"); return has(v, "資料來源失敗（基隆）") && has(q(v, "KEE11305"), "無即時資料") && has(q(v, "dome"), "剩 300 格"); });
+  check("興雅國中：顯示格數，活動日不標紅", function () { var c = q(view("event"), "xingya"); return has(c, "剩 100 格") && has(c, "總 447 格") && !c.classList.contains("event"); });
+  return results;
+}
+
+function showTestMenu(root, runAll) {
+  root.textContent = "";
+  add(root, el("h1", "", "測試頁（假資料）"));
+  var back = el("p"); back.appendChild(link("?", "回即時頁面")); back.lastChild.target = "_self";
+  root.appendChild(back);
+  var ul = el("ul");
+  Object.keys(CASES).forEach(function (name) {
+    var li = el("li"), a = link("?test=" + name, name); a.target = "_self";
+    add(li, a, document.createTextNode("　" + CASES[name].label));
+    ul.appendChild(li);
+  });
+  var liAll = el("li"), all = link("?test=all", "all"); all.target = "_self";
+  add(liAll, all, document.createTextNode("　執行自動檢查"));
+  ul.appendChild(liAll);
+  root.appendChild(ul);
+  if (!runAll) return;
+
+  var results = runChecks();
+  var passed = results.filter(function (r) { return r.ok; }).length;
+  var h = el("h2", "", "自動檢查：" + passed + " / " + results.length + " 通過");
+  h.id = "summary";
+  root.appendChild(h);
+  var table = el("table");
+  results.forEach(function (r) {
+    var tr = el("tr");
+    add(tr, el("td", "", r.ok ? "通過" : "失敗"), el("td", "", r.title + (r.note ? "（" + r.note + "）" : "")));
+    table.appendChild(tr);
+  });
+  root.appendChild(table);
+}
+
+(function main() {
+  var root = document.getElementById("app");
+  var test = new URLSearchParams(location.search).get("test");
+  if (test === null) startLive(root);
+  else if (CASES.hasOwnProperty(test)) renderCase(root, test);
+  else showTestMenu(root, test === "all");
+})();
+</script>
+</body>
+</html>
