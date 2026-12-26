@@ -102,7 +102,6 @@ var PLACES = [
 var KEELUNG = [
   { id: "KEE11101", title: "信二停車場", name: "力揚基隆信二立體", total: 500, address: "信二路232之1號", price: "" },
   { id: "KEE11307", title: "信義國小停車場", name: "信義國小地下停車場", total: 349, address: "仁二路135號B1", price: "30/時" },
-  { id: "KEE12202", title: "信義區公所力揚停車場", name: "力揚信義區公所", total: 42, address: "信二路179號旁", price: "" },
   { id: "KEE11305", title: "東岸停車場", name: "基隆東岸停車場", total: 577, address: "仁二路236號B1-B4", price: "30/時" }
 ];
 var KEELUNG_CACHE_MINUTES = 5;
@@ -587,9 +586,9 @@ function runChecks() {
     return priceText(p).indexOf("牌價（停管處，未核實）") === 0;
   });
   check("頁面沒有「不淋雨」字樣", function () { return !has(view("normal"), "不淋雨"); });
-  check("基隆四場都顯示格數與資料時間", function () {
+  check("基隆三場都顯示格數與資料時間", function () {
     var v = view("keelung");
-    return KEELUNG.length === 4 && KEELUNG.every(function (lot) { return has(q(v, lot.id), "剩 30 格") && has(q(v, lot.id), "資料時間"); });
+    return KEELUNG.length === 3 && KEELUNG.every(function (lot) { return has(q(v, lot.id), "剩 30 格") && has(q(v, lot.id), "資料時間"); });
   });
   check("基隆超過 1 小時：不顯示數字", function () { var v = view("klstale"); return KEELUNG.every(function (lot) { return has(q(v, lot.id), "無即時資料") && !/剩 \d+ 格/.test(q(v, lot.id).textContent); }); });
   check("基隆來源失敗：顯示原因，台北照常", function () { var v = view("klfail"); return has(v, "資料來源失敗（基隆）") && has(q(v, "KEE11305"), "無即時資料") && has(q(v, "dome"), "剩 300 格"); });
