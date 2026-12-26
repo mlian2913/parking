@@ -39,12 +39,25 @@
   .nearby .spaces { font-size: 1.2rem; }
   table { border-collapse: collapse; width: 100%; font-size: .9rem; }
   td, th { border: 1px solid #ccc; padding: 4px 8px; text-align: left; vertical-align: top; }
+  summary { cursor: pointer; font-weight: 700; padding: 6px 0; }
+  label { display: block; margin: 8px 0; }
+  input { font: inherit; font-size: 16px; width: 100%; padding: 4px 8px; border: 1px solid #999; border-radius: 4px; }
 </style>
 </head>
 <body>
 <main>
   <noscript><p class="alert error">此頁需要 JavaScript 才能讀取停車資料。</p></noscript>
   <div id="app"><p>讀取中…</p></div>
+  <!-- 放在 #app 外面：畫面每 15 秒重畫時，打到一半的字才不會被清掉 -->
+  <details id="keybox" hidden>
+    <summary>TDX 金鑰設定（基隆查詢次數不夠時用）</summary>
+    <p class="small">填了之後用你的 TDX 會員身分查詢基隆。金鑰只存在這支手機的瀏覽器裡，只會送給交通部 TDX 登入用。沒填也能用，每天次數較少。</p>
+    <p class="small">取得方式：<a href="https://tdx.transportdata.tw/register" target="_blank" rel="noopener">註冊一般會員</a> → 會員中心 → 資料服務 → API 金鑰。</p>
+    <label>Client Id <input id="keyid" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <label>Client Secret <input id="keysecret" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
+    <p><button id="keysave">儲存並測試</button> <button id="keyclear">清除金鑰</button></p>
+    <p id="keystatus" class="small"></p>
+  </details>
 </main>
 
 <script>
@@ -56,7 +69,9 @@ var SOURCES = {
   live: "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_allavailable.xml",
   desc: "https://tcgbusfs.blob.core.windows.net/blobtcmsv/TCMSV_alldesc.xml",
   /* 基隆：交通部 TDX。不登入使用，每個網路每天約 20 次，所以不自動更新 */
-  keelung: "https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/ParkingAvailability/City/Keelung?%24format=JSON"
+  keelung: "https://tdx.transportdata.tw/api/basic/v1/Parking/OffStreet/ParkingAvailability/City/Keelung?%24format=JSON",
+  /* 有填金鑰時，先到這裡換通行證 */
+  token: "https://tdx.transportdata.tw/auth/realms/TDXConnect/protocol/openid-connect/token"
 };
 
 /* 內建備援：靜態檔讀不到時用這裡的總格數 */
@@ -387,7 +402,9 @@ function render(root, state, now, options) {
     kb.disabled = !!(kl && kl.busy);
     kb.onclick = options.onKeelung;
     root.appendChild(add(el("p"), kb));
-    root.appendChild(el("p", "small", "基隆不會自動更新：免費查詢每個網路每天約 20 次。"));
+    root.appendChild(el("p", "small", options.hasKey
+      ? "基隆不會自動更新。目前用你的 TDX 金鑰查詢（每分鐘最多 5 次）。"
+      : "基隆不會自動更新：免費查詢每個網路每天約 20 次。次數不夠可在頁面最下方設定 TDX 金鑰。"));
   }
   if (kl && kl.error) root.appendChild(el("p", "alert error", "資料來源失敗（基隆）：" + kl.error));
   KEELUNG.forEach(function (lot) { root.appendChild(keelungCard(lot, kl, now)); });
@@ -399,10 +416,10 @@ function render(root, state, now, options) {
 
 /* ========== 即時執行 ========== */
 
-function fetchText(url, seconds) {
+function fetchText(url, seconds, init) {
   var ctl = new AbortController();
   var timer = setTimeout(function () { ctl.abort(); }, seconds * 1000);
-  return fetch(url, { cache: "no-store", signal: ctl.signal })
+  return fetch(url, Object.assign({ cache: "no-store", signal: ctl.signal }, init || {}))
     .then(function (res) {
       if (!res.ok) throw new Error("伺服器回應 HTTP " + res.status);
       return res.text();
@@ -415,11 +432,77 @@ function fetchText(url, seconds) {
     .finally(function () { clearTimeout(timer); });
 }
 
+/* ---------- TDX 金鑰（只存在這個瀏覽器） ---------- */
+
+function loadJson(name) { try { return JSON.parse(localStorage.getItem(name)); } catch (e) { return null; } }
+function savedKey() { var k = loadJson("tdxKey"); return k && k.id && k.secret ? k : null; }
+
+/* 用金鑰換通行證，回傳 { token, expires } */
+function requestToken(key) {
+  var body = new URLSearchParams({ grant_type: "client_credentials", client_id: key.id, client_secret: key.secret });
+  return fetchText(SOURCES.token, 20, { method: "POST", body: body })
+    .catch(function (e) {
+      if (/HTTP (400|401)/.test(e.message)) throw new Error("TDX 金鑰不正確或尚未開通");
+      throw e;
+    })
+    .then(function (t) {
+      var d = JSON.parse(t);
+      if (!d.access_token) throw new Error("TDX 登入沒有回傳通行證");
+      return { token: d.access_token, expires: Date.now() + (d.expires_in || 3600) * 1000 };
+    });
+}
+function storeToken(t) { try { localStorage.setItem("tdxToken", JSON.stringify(t)); } catch (e) {} }
+
+/* 沒填金鑰就直接查；有填就帶通行證，通行證失效時重換一次 */
+function fetchKeelung() {
+  var key = savedKey();
+  if (!key) return fetchText(SOURCES.keelung, 20);
+  function withToken(t) { return fetchText(SOURCES.keelung, 20, { headers: { Authorization: "Bearer " + t.token } }); }
+  function renew() { return requestToken(key).then(function (t) { storeToken(t); return withToken(t); }); }
+  var saved = loadJson("tdxToken");
+  if (!saved || !(saved.expires - Date.now() > 60000)) return renew();
+  return withToken(saved).catch(function (e) {
+    if (/HTTP 401/.test(e.message)) return renew();
+    throw e;
+  });
+}
+
+function setupKeyBox(onChange) {
+  var box = document.getElementById("keybox"), id = document.getElementById("keyid"),
+      secret = document.getElementById("keysecret"), save = document.getElementById("keysave"),
+      clear = document.getElementById("keyclear"), status = document.getElementById("keystatus");
+  function show(text) { status.textContent = text; }
+  box.hidden = false;
+  show(savedKey() ? "已設定金鑰。" : "尚未設定金鑰。");
+  save.onclick = function () {
+    var key = { id: id.value.trim(), secret: secret.value.trim() };
+    if (!key.id || !key.secret) { show("兩欄都要填。"); return; }
+    save.disabled = true; show("測試中…");
+    requestToken(key)
+      .then(function (t) {
+        try { localStorage.setItem("tdxKey", JSON.stringify(key)); }
+        catch (e) { throw new Error("這個瀏覽器不讓網頁儲存資料（私密瀏覽模式？）"); }
+        storeToken(t);
+        id.value = ""; secret.value = "";
+        show("登入成功，金鑰已存在這支手機。");
+        onChange();
+      })
+      .catch(function (e) { show("沒有儲存：" + e.message); })
+      .finally(function () { save.disabled = false; });
+  };
+  clear.onclick = function () {
+    try { localStorage.removeItem("tdxKey"); localStorage.removeItem("tdxToken"); } catch (e) {}
+    id.value = ""; secret.value = "";
+    show("已清除，改回不登入查詢。");
+    onChange();
+  };
+}
+
 function startLive(root) {
   var state = { loading: true, busy: false, live: null, desc: null, liveError: "", descError: "",
                 kl: { loading: true, busy: false, data: null, error: "" } };
 
-  function draw() { render(root, state, Date.now(), { onRefresh: loadLive, onKeelung: function () { loadKeelung(true); } }); }
+  function draw() { render(root, state, Date.now(), { onRefresh: loadLive, onKeelung: function () { loadKeelung(true); }, hasKey: !!savedKey() }); }
 
   /* force=false（開頁面時）：5 分鐘內查過就沿用，避免重新開頁面耗掉每日次數 */
   function loadKeelung(force) {
@@ -435,14 +518,16 @@ function startLive(root) {
       } catch (e) { /* 沒有暫存就照常查詢 */ }
     }
     kl.busy = true; draw();
-    fetchText(SOURCES.keelung, 20)
+    fetchKeelung()
       .then(function (t) {
         kl.data = parseKeelung(t); kl.error = "";
         try { localStorage.setItem("keelungCache", JSON.stringify({ at: Date.now(), text: t })); } catch (e) {}
       })
       .catch(function (e) {
         kl.data = null;
-        kl.error = /HTTP 429/.test(e.message) ? "今天的免費查詢次數用完了，明天再試" : e.message;
+        kl.error = !/HTTP 429/.test(e.message) ? e.message
+          : savedKey() ? "查詢太頻繁（每分鐘最多 5 次）或本月點數用完，請稍後再試"
+          : "今天的免費查詢次數用完了，明天再試";
       })
       .finally(function () { kl.busy = false; kl.loading = false; draw(); });
   }
@@ -463,6 +548,7 @@ function startLive(root) {
       .finally(draw);
   }
 
+  setupKeyBox(function () { draw(); loadKeelung(true); });
   loadLive();
   loadDesc();
   loadKeelung(false);
